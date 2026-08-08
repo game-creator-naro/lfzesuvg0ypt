@@ -1,0 +1,824 @@
+<!doctype html>
+<html lang="ja">
+<head><script>var __GCN_ASSETS__ = {"images":{},"sfx":{},"music":{},"videos":{},"models":{}};
+// bridge: 自由記述 HTML モード（rtfree-3）向けの依存ゼロ IIFE ブリッジ（D-043・docs/freeform-design.md）。
+// K3 が書いた完全な HTML 文書に、合成時（apps/platform/src/gen/compose.ts の composeFreeform）が
+// <head> 直後へ <script> として 1 本インライン注入する。
+//
+// postMessage プロトコルは games/runtime/gamekit.js と**同一のメッセージ種別・ペイロード形式**を使う。
+// これにより Play.tsx / apps/platform/src/verify/gate-a.ts の受け側は変更不要になる
+// （親 → iframe: {kind:"gamekit-init", versionId, saveData, publicTitle}+port2 / iframe → 親: gamekit-ready
+//   / gamekit-error / gamekit-score / gamekit-save）。
+//
+// 公開 API（apps/platform/src/ai/prompts.ts の buildFreeformReference と同期させること）:
+//   GCN.saveData  … 復元用セーブデータ。init 受信までは null、受信後は渡されたオブジェクト
+//   GCN.publicTitle … プレイページで公開されているゲーム名（文字列）。init 受信までは null。
+//     受信時に document.title と文書内の全 [data-gcn-title] 要素（textContent）へも自動反映する
+//     （rtfree-3 / D-067。canvas に直接描くゲームは GCN.publicTitle || "仮タイトル" の形で読む）
+//   GCN.assets    … 生成素材マニフェスト（images/sfx/music/videos/models。値は URL 文字列）。
+//     __GCN_ASSETS__ グローバル（compose.ts が注入）があればそれを使い、無ければ空マニフェスト
+//   GCN.score(n)   … スコア（数値）を親ページへ送信する
+//   GCN.save(str)  … セーブデータ（JSON 文字列。呼び出し側で JSON.stringify 済みのもの）を送信する
+//   GCN.onInit     … 任意のユーザー定義コールバック（function (saveData) {...}）。
+//     init 受信時に saveData を渡して呼ばれる（生成ロジック側が代入する。未定義なら何もしない）
+//
+// このファイルのソースには script 閉じタグの文字列（山括弧 + スラッシュ + script）を
+// 含めないこと（compose.ts が script 要素として生のまま埋め込むため。含めると HTML パーサが
+//  そこでスクリプトを終端してしまう）。
+(function (global) {
+  "use strict";
+
+  var MAX_REPORTED_ERRORS = 20; // 診断チャネルへの連投防止（同一フレームで例外が続くケース対策）
+  // rtfree-2（D-045）: 自分由来と判定できないエラーの診断枠。自動修正はしないが、
+  // 「ホワイトリストが厳しすぎて本物のエラーを落としていないか」を D1 で測れるように少数だけ通す。
+  // 自分由来の枠（MAX_REPORTED_ERRORS）とは別勘定にして、拡張のノイズが本物のエラーを押し出さないようにする
+  var MAX_FOREIGN_REPORTS = 3;
+  // rtfree-2（D-045 追補 3・codex-review P2-1）: gamekit-init より前のエラーを溜めるキューは
+  // **両方の枠の合計**を収容する。以前は MAX_REPORTED_ERRORS（20）しか無く、self 枠と foreign 枠が
+  // 同じキューを食い合っていた（拡張 3 件の後に自分由来 20 件が来ると 17 件しか入らず、逆順なら
+  // foreign サンプルが全部落ちる）。docs/decisions.md が約束した「別勘定」がここで崩れていた。
+  // reportError は枠ごとの上限を**push より前**に課すので、実際に積まれるのは self ≤ 20 + foreign ≤ 3。
+  var MAX_PENDING_ERRORS = MAX_REPORTED_ERRORS + MAX_FOREIGN_REPORTS;
+  // 診断値の上限（親 → D1 へ運ぶため有界にする）
+  var MAX_SELF_ERROR_COUNT = 9999;
+
+  var diagPort = null;
+  var diagVersionId = null;
+  var reportedErrorCount = 0;
+  var foreignReportCount = 0;
+  var pendingErrors = []; // port 確立前に発生したエラーを溜めておき、確立後にまとめて送る
+  var readyFlag = false; // load + rAF 2 フレーム経過（ready 自動送信の条件その 1）
+  var readySent = false;
+  // rtfree-2（D-045 追補・敵対的検証の指摘 1b）: 自分由来のエラーを何件観測したか。
+  // ready は「読み込みが終わった」ではなく「**起動できた**」の合図でなければならない。
+  // 以前は load + rAF 2 回で無条件送信していたため、起動時の同期例外で真っ黒になった
+  // ゲームでも ready が飛び、親・サーバーが「起動成功した版」と誤認して自動修正を止めていた。
+  // 追補 3（codex-review P1-1）: 件数として持ち、gamekit-ready の payload にも載せる。
+  // 親はこれを HTTP 報告へ転送し、サーバーは「観測エラー付きの ready」を権威にしない
+  // （報告 POST の到達順に依存せず、ランタイム自身の観測を根拠にできる）
+  var selfErrorCount = 0;
+
+  // ==========================================================================
+  // rtfree-2（D-045）: エラーの発生源フィルタ
+  //
+  // 実害: ブラウザ拡張（MetaMask）が注入したスクリプトの例外を gamekit-error として親へ報告し、
+  // 親が「ゲームが壊れた」と誤認して自動修正（= K3 の再生成 = クレジット消費）を走らせていた。
+  //
+  // 方針は**ホワイトリスト**（自分の URL だけ許可）。chrome-extension: / moz-extension: /
+  // safari-web-extension: … といったスキームの**ブラックリスト列挙は採らない** — 拡張の種類は
+  // 無限にあり列挙は必ず漏れるため（同じ教訓を D-044 の静的検査でも得ている）。
+  // ==========================================================================
+
+  // sandbox（allow-same-origin なし）の文書はオペークオリジンで location.origin が "null" に
+  // なるため使えない。URL パーサ自体は文書のオリジン不透明性の影響を受けないので、
+  // location.href を parse して scheme + host を自前で取り出す。
+  var ownOriginPrefix = (function () {
+    try {
+      var parsed = new global.URL(String(global.location.href));
+      if (!parsed.protocol || !parsed.host) {
+        return null;
+      }
+      return parsed.protocol + "//" + parsed.host + "/";
+    } catch (e) {
+      return null;
+    }
+  })();
+
+  function ownDocumentUrl() {
+    try {
+      return String(global.location.href);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * error イベントの filename が「自分の文書（と同一オリジンの素材）」かどうか。
+   * インラインスクリプトの例外では filename に文書 URL がそのまま入り、
+   * 同一オリジンの外部スクリプト（/a/<versionId>/…）ではその URL が入る。どちらも許可する。
+   *
+   * filename が空文字 / undefined のケースは**自分由来と確認できない**ため false に倒す。
+   * opaque-origin sandbox の WebKit では、自文書の inline 例外も filename="" / "Script error." /
+   * 空 stack に匿名化され得るが、拡張等との区別が付かない。親はこの厳密な形だけを
+   * opaque-unattributed として観測し、自動修正には使わない（D-058）。
+   */
+  function isOwnSourceUrl(url) {
+    if (typeof url !== "string" || url === "") {
+      return false;
+    }
+    if (ownOriginPrefix !== null) {
+      return url.slice(0, ownOriginPrefix.length) === ownOriginPrefix;
+    }
+    // オリジンを取り出せない文書（about:blank 等）は文書 URL との完全一致だけを許可する
+    var href = ownDocumentUrl();
+    return href !== null && url === href;
+  }
+
+  /**
+   * unhandledrejection には filename が無いため、reason.stack に自分のオリジンが現れるかで判定する
+   * （ホワイトリスト方針は維持）。stack が無い / オリジンを取り出せない = **判定不能は「自分由来ではない」に倒す**。
+   * 理由: 誤って自分由来とみなすと無駄な K3 再生成（実費）が発生する。一方こちらに倒しても
+   * 診断報告自体は届き（自動修正だけしない）、ユーザーはチャットで修正を指示できる。
+   * 起動失敗の主な形は同期例外（error イベント + filename あり）なので、取りこぼしは限定的。
+   */
+  function stackMentionsOwnSource(stack) {
+    if (typeof stack !== "string" || stack === "" || ownOriginPrefix === null) {
+      return false;
+    }
+    return stack.indexOf(ownOriginPrefix) !== -1;
+  }
+
+  function emptyAssetsManifest() {
+    return { images: {}, sfx: {}, music: {}, videos: {}, models: {} };
+  }
+
+  // compose.ts が bridge スクリプトの直前に `var __GCN_ASSETS__ = {...};` を注入する
+  // （games/runtime/gamekit.js の __GAMEKIT_ASSETS__ と同じ取り込み方式）。
+  // 取り込んだらグローバルからは即座に消す（生成ロジックに生の変数を触らせない）
+  var assetsManifest = (function () {
+    var manifest = global.__GCN_ASSETS__;
+    try {
+      delete global.__GCN_ASSETS__;
+    } catch (e) {}
+    return manifest && typeof manifest === "object" ? manifest : emptyAssetsManifest();
+  })();
+
+  function sendPortMessage(payload) {
+    if (!diagPort) {
+      return;
+    }
+    try {
+      diagPort.postMessage(payload);
+    } catch (e) {
+      // port が閉じている等は握りつぶす（診断送信の失敗でゲーム進行を止めない）
+    }
+  }
+
+  /**
+   * @param selfOrigin false を渡すと「自分由来と確認できないエラー」として扱う（既定は true）。
+   *   親はこの印を見て自動修正（課金）を要求しない。**判定の権威は親**であり、これは親に渡す材料。
+   */
+  function reportError(message, stack, selfOrigin) {
+    var isSelf = selfOrigin !== false;
+    if (isSelf) {
+      // 打ち切り（上限超過）の前に数える。上限に達したあとのエラーでも「起動できていない」
+      // 事実は変わらないため、ready を送らない判断はここで確定させる
+      if (selfErrorCount < MAX_SELF_ERROR_COUNT) {
+        selfErrorCount += 1;
+      }
+      if (reportedErrorCount >= MAX_REPORTED_ERRORS) {
+        return;
+      }
+      reportedErrorCount += 1;
+    } else {
+      if (foreignReportCount >= MAX_FOREIGN_REPORTS) {
+        return;
+      }
+      foreignReportCount += 1;
+    }
+    var payload = {
+      kind: "gamekit-error",
+      versionId: diagVersionId,
+      message: String(message === null || message === undefined ? "unknown error" : message),
+      stack: stack ? String(stack) : undefined,
+      // rtfree-2（D-045）: 親が自動修正を要求してよいかの材料。
+      // selfOrigin=false → 自分のコード由来と確認できない（拡張由来の可能性）
+      // afterReady=true  → gamekit-ready 送信後に起きた（= 起動には成功している）
+      selfOrigin: isSelf,
+      afterReady: readySent
+    };
+    if (!diagPort) {
+      if (pendingErrors.length < MAX_PENDING_ERRORS) {
+        pendingErrors.push(payload);
+      }
+      return;
+    }
+    sendPortMessage(payload);
+  }
+
+  function tryReportReady() {
+    // rtfree-2（D-045 追補）: 自分由来のエラーを 1 件でも観測していたら ready は送らない。
+    // 「起動時に真っ黒 → その後 ready」で自動修正が取りこぼされる後退を塞ぐ。
+    // なおこの判定は ready 送信前だけに効く（送信後のエラーは readySent で先に return する）ため、
+    // 「起動には成功したがプレイ中に落ちた」ゲームの ready は従来どおり有効。
+    if (readySent || !diagPort || !readyFlag || selfErrorCount > 0) {
+      return;
+    }
+    readySent = true;
+    // selfErrorCount は上の条件により常に 0 だが、payload には明示的に載せる（追補 3・P1-1）。
+    // 親・サーバーは「ready と一緒に運ばれてきた観測件数」だけを見れば良く、
+    // gamekit-error の HTTP 報告が失われた／遅れて処理された場合でも判断が壊れない
+    sendPortMessage({ kind: "gamekit-ready", versionId: diagVersionId, selfErrorCount: selfErrorCount });
+  }
+
+  // ==========================================================================
+  // rtfree-3（D-067）: 公開タイトル（親 Play.tsx が gamekit-init に積む games.title）の反映。
+  //
+  // 自由記述モードには GameKit のようなタイトル画面の構造が無いため、「どの要素がタイトルか」は
+  // 文書側が data-gcn-title 属性で宣言する契約にする（docs/freeform-design.md「bridge の仕様」）。
+  // 反映はプッシュ型 — ゲームが先に開始オーバーレイを描いてから init が届く順序が普通に起こるため、
+  // 受信時に既存 DOM を書き換える。描画順に依存しない。
+  //
+  // 置換は textContent 限定で innerHTML は使わない。公開タイトルはクリエイターの自由入力であり、
+  // HTML として解釈させると生成ゲームの文書内へ任意マークアップを流し込めてしまう
+  // （値をデータとしてのみ扱う原則。Play.tsx の toInlineScriptJson と同じ考え方）。
+  //
+  // 受信検証（文字列かつ trim 後が非空）は gamekit.js rt-10 / gamekit3d.js rt3d-3 と同じ形に揃える。
+  // DOM 操作は fail-open: タイトル表示の失敗でゲーム進行や ready 送信を止めない。
+  // ==========================================================================
+  function applyPublicTitle(value) {
+    if (typeof value !== "string") {
+      return;
+    }
+    var title = value.trim();
+    if (title === "") {
+      return;
+    }
+    GCN.publicTitle = title;
+    try {
+      global.document.title = title;
+    } catch (e) {}
+    try {
+      var nodes = global.document.querySelectorAll("[data-gcn-title]");
+      for (var i = 0; i < nodes.length; i++) {
+        nodes[i].textContent = title;
+      }
+    } catch (e) {}
+  }
+
+  // オペークオリジンでは event.origin が "null" になり送信元検証に使えないため、
+  // MessageChannel の port を専有すること自体を認証代わりにする（gamekit.js と同じ考え方）。
+  // compose.ts は正常形 HTML の <head> 直後へ注入し、stopImmediatePropagation で後続の
+  // 生成ロジックへ同じイベント・port を渡さない。ただし malformed な要素順では先行 script を
+  // 原理的に排除できないため、これは defense-in-depth であり権威的制御は Play.tsx 側が担う。
+  global.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.kind !== "gamekit-init") {
+      return;
+    }
+    event.stopImmediatePropagation();
+    diagVersionId = typeof data.versionId === "string" ? data.versionId : null;
+    if (data.saveData !== undefined && data.saveData !== null && typeof data.saveData === "object") {
+      GCN.saveData = data.saveData;
+    }
+    // rtfree-3（D-067）: port の有無に関係なく反映する（下の early return より前に置く）。
+    // 公開タイトルの表示は診断チャネルとは独立した機能で、port が取れない環境でも出るべきもの
+    applyPublicTitle(data.publicTitle);
+    diagPort = (event.ports && event.ports[0]) || null;
+    if (!diagPort) {
+      return;
+    }
+    for (var i = 0; i < pendingErrors.length; i++) {
+      pendingErrors[i].versionId = diagVersionId;
+      sendPortMessage(pendingErrors[i]);
+    }
+    pendingErrors = [];
+    // rtfree-2（D-045 追補 3・codex-review P1-2）: onInit は **ready より必ず前**に呼ぶ。
+    // onInit はセーブ復元などゲームの初期化を行う場所であり、ここで throw する = 起動できていない。
+    // 以前は init が「load + rAF 2 回」より後に届くと readyFlag が既に true のため、
+    // tryReportReady() → onInit の順になり、onInit の例外が afterReady:true 扱いで報告され、
+    // 親が唯一の自動修正を抑制していた（D-045 で塞いだはずの「起動時の同期例外」の別経路）。
+    // 例外は reportError 経由で selfErrorCount を増やすので、下の tryReportReady が ready を見送る。
+    if (typeof GCN.onInit === "function") {
+      try {
+        GCN.onInit(GCN.saveData);
+      } catch (e) {
+        reportError(e && e.message ? e.message : String(e), e && e.stack);
+      }
+    }
+    // init が ready 条件（load + rAF 2 回）より後に届いた場合はここで即送信、
+    // 先に届いていた場合は load ハンドラ側の tryReportReady が後から送る（順序両対応）
+    tryReportReady();
+  });
+
+  global.addEventListener("error", function (event) {
+    // rtfree-2（D-045）: filename のホワイトリスト判定。自分の文書 / 同一オリジンの素材だけが
+    // 自動修正の候補になる（拡張注入スクリプトは filename が chrome-extension://… 等で弾かれる）
+    reportError(event.message, event.error && event.error.stack, isOwnSourceUrl(event.filename));
+  });
+  global.addEventListener("unhandledrejection", function (event) {
+    var reason = event.reason;
+    var stack = reason && reason.stack;
+    reportError(
+      reason && reason.message ? reason.message : String(reason),
+      stack,
+      stackMentionsOwnSource(stack)
+    );
+  });
+
+  // ready 自動送信: load イベントの後、requestAnimationFrame を 2 回挟んでからフラグを立てる
+  // （1 回だと最初の描画が済む前に ready を送ってしまい得るため。ゲート A の headless 検証が
+  // 最初のスクリーンショットを撮る前に初期描画が済んでいることを期待するため 2 回待つ）。
+  // rtfree-2（D-045 追補）: フラグが立っても、それまでに自分由来のエラーを観測していれば
+  // tryReportReady が送信を見送る（= ready は「読み込み完了」ではなく「起動できた」の合図）。
+  global.addEventListener("load", function () {
+    global.requestAnimationFrame(function () {
+      global.requestAnimationFrame(function () {
+        readyFlag = true;
+        tryReportReady();
+      });
+    });
+  });
+
+  // 送信抑制（ベストエフォートの UX 最適化）: GameKit と違い呼び出し頻度を生成コード側が
+  // 握るため、善意のゲームループ内から毎フレーム呼ばれた場合の MessagePort 連投を減らす。
+  // ただし bridge は未信頼のゲームコードと同一レルムにあり原理的に回避可能なので、これは
+  // セキュリティ境界ではない。D1 POST の権威的な入力・レート・帯域制御は、信頼済み親ページの
+  // Play.tsx が全ランタイム共通で行う（games/runtime/gamekit.js rt-9 の抑制も同じ位置づけ）。
+  // bridge 自身は「先頭即時 + 2 秒クールダウン + 末尾フラッシュ」に抑制する。
+  // クールダウン中の合成則はチャネルごとに異なる: サーバーはスコアを「受信した値のベスト」で
+  // 保持するため、score は最大値を残す（100 → 0 と続いても 100 を失わない）。save は最新値が正。
+  var THROTTLE_MS = 2000;
+  var TEARDOWN_WINDOW_MS = 2000;
+  // teardown 窓内の即時フラッシュ回数上限（チャネル別）。score は本文が数百バイトなので余裕を
+  // 持たせ、save は最大 4KB 強 × keepalive の合計 in-flight 64KiB 制限（Fetch 仕様）を圧迫しない
+  // よう 3 回に絞る（3 × 4KB ≒ 12KB。codex-review 反復 6 P2。現実のゲームの teardown 書き込みは
+  // 1〜2 回であり実質失わない）
+  var TEARDOWN_SCORE_FLUSH_BUDGET = 10;
+  var TEARDOWN_SAVE_FLUSH_BUDGET = 3;
+  // 通常の compose 出力では bridge を生成コードより前へ注入するため、この時点の Date.now /
+  // setTimeout を閉じ込め、後からの偶発的な monkey-patch の影響を減らす（反復 6 P1）。ただし
+  // 不正な HTML 配置等で先行 script が存在し得る以上、未汚染を権威性の根拠にはしない。
+  var nativeDateNow = Date.now;
+  var nativeSetTimeout = global.setTimeout.bind(global);
+  function makeThrottledSender(send, coalesce, teardownBudgetMax) {
+    var cooldown = false;
+    var pending = null;
+    function trigger(value) {
+      cooldown = true;
+      send(value);
+      nativeSetTimeout(function () {
+        cooldown = false;
+        if (pending !== null) {
+          var next = pending;
+          pending = null;
+          trigger(next);
+        }
+      }, THROTTLE_MS);
+    }
+    // teardown 用の即時フラッシュ窓。trusted なライフサイクルイベントを bridge のリスナーが
+    // 観測したときだけ「時間窓 + 回数上限」が付与され、窓内のクールダウン中 submit は即時
+    // フラッシュされる。これにより「ゲーム側の pagehide ハンドラが bridge のフラッシュより後に
+    // GCN.save/score を呼ぶ」順序でも、teardown 中に同一チャネルへ複数回書く正当なゲーム
+    // （pagehide リスナー 2 つ等。codex-review 反復 5 P1）でも最終値を取りこぼさない。
+    // document.visibilityState は Object.defineProperty で偽装できる（反復 4 P1）ため判定に
+    // 使わない — 窓は trusted イベント由来のみで、合成イベント・プロパティ偽装では開かない。
+    // 乱用の上限は「実イベント 1 回あたり teardownBudgetMax 回・TEARDOWN_WINDOW_MS 以内」。
+    // 上限超過後の書き込みは pending に合成されるだけになる（現実のゲームの teardown 書き込みは
+    // 1〜2 回であり実質失わない）
+    var teardownWindowUntil = 0;
+    var teardownFlushBudget = 0;
+    function submit(value) {
+      if (cooldown) {
+        pending = pending === null ? value : coalesce(pending, value);
+        if (teardownFlushBudget > 0 && nativeDateNow() < teardownWindowUntil) {
+          teardownFlushBudget--;
+          submit.flush();
+        }
+        return;
+      }
+      trigger(value);
+    }
+    // ページ破棄時の取りこぼし防止: クールダウン待ちの未送信値を即時送信する
+    // （タイマーはフレーム破棄で消えるため、待っていると親に届かない）
+    submit.flush = function () {
+      if (pending !== null) {
+        var next = pending;
+        pending = null;
+        send(next);
+      }
+    };
+    submit.armTeardownFlush = function () {
+      teardownWindowUntil = nativeDateNow() + TEARDOWN_WINDOW_MS;
+      teardownFlushBudget = teardownBudgetMax;
+    };
+    submit.disarmTeardownFlush = function () {
+      teardownWindowUntil = 0;
+      teardownFlushBudget = 0;
+    };
+    return submit;
+  }
+  var sendScoreThrottled = makeThrottledSender(function (score) {
+    sendPortMessage({ kind: "gamekit-score", versionId: diagVersionId, score: score });
+  }, function (a, b) {
+    return a > b ? a : b;
+  }, TEARDOWN_SCORE_FLUSH_BUDGET);
+  var sendSaveThrottled = makeThrottledSender(function (json) {
+    sendPortMessage({ kind: "gamekit-save", versionId: diagVersionId, data: json });
+  }, function (a, b) {
+    return b;
+  }, TEARDOWN_SAVE_FLUSH_BUDGET);
+  function flushPendingMessages() {
+    sendScoreThrottled.flush();
+    sendSaveThrottled.flush();
+  }
+  function armTeardownFlush() {
+    sendScoreThrottled.armTeardownFlush();
+    sendSaveThrottled.armTeardownFlush();
+  }
+  function disarmTeardownFlush() {
+    sendScoreThrottled.disarmTeardownFlush();
+    sendSaveThrottled.disarmTeardownFlush();
+  }
+  // pagehide は iOS Safari でも発火する。visibilitychange は保険（gamekit.js rt-9 と同じ）。
+  // isTrusted ガード: ゲームコードが dispatchEvent(new Event("pagehide")) で合成イベントを
+  // 連打してもフラッシュ（= スロットリングのバイパス経路）を踏めないようにする。
+  // フラッシュ後に arm するのは、同じイベントディスパッチ内で後から動くゲーム側ハンドラの
+  // GCN.save/score を即時送信するため（時間窓 + 回数上限。makeThrottledSender 参照）。
+  // hidden 判定は偽装可能な visibilityState を見ず「pagehide = 破棄へ向かう」
+  // 「visibilitychange = 表示状態が切り替わった」という trusted イベントの発生自体で扱う。
+  global.addEventListener("pagehide", function (event) {
+    if (event.isTrusted) {
+      flushPendingMessages();
+      armTeardownFlush();
+    }
+  });
+  global.addEventListener("pageshow", function (event) {
+    // bfcache から復帰したら通常のスロットリング動作に戻す（未使用の窓を破棄）
+    if (event.isTrusted) {
+      disarmTeardownFlush();
+    }
+  });
+  global.addEventListener("visibilitychange", function (event) {
+    // hidden への遷移か visible への復帰かを visibilityState で区別しない（偽装可能なため）。
+    // どちら向きでも「未送信分をフラッシュして窓を付与」で統一する — visible 復帰時に短時間の
+    // 即時送信を許すだけで、乱用には trusted イベントの実発生が必要なので有害でない
+    if (event.isTrusted) {
+      flushPendingMessages();
+      armTeardownFlush();
+    }
+  });
+
+  var GCN = {
+    saveData: null,
+    // rtfree-3（D-067）: 公開タイトル。gamekit-init 受信までは null（プレビューでは常に null）
+    publicTitle: null,
+    assets: assetsManifest,
+    onInit: undefined,
+    score: function (n) {
+      if (typeof n !== "number" || !isFinite(n)) {
+        reportError("GCN.score: 数値を渡してください");
+        return;
+      }
+      sendScoreThrottled(Math.floor(n));
+    },
+    save: function (json) {
+      if (typeof json !== "string") {
+        reportError("GCN.save: JSON 文字列を渡してください（JSON.stringify 済みのもの）");
+        return;
+      }
+      sendSaveThrottled(json);
+    }
+  };
+
+  global.GCN = GCN;
+})(window);
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>たまねぎのヒゲぬき</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;overflow:hidden;background:#ff9d5c;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;font-family:system-ui,"Hiragino Sans",sans-serif}
+#c{display:block;width:100%;height:100%;touch-action:none}
+.ov{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;touch-action:none;text-align:center}
+#start{border:0;cursor:pointer;color:#5a3d1e;padding:calc(env(safe-area-inset-top) + 20px) 24px calc(env(safe-area-inset-bottom) + 24px);
+background:radial-gradient(rgba(255,255,255,.15) 12%,transparent 13%),linear-gradient(160deg,#ffd66e,#ff9d5c 60%,#ff7e6b);background-size:52px 52px,100% 100%}
+#start[hidden]{display:none}
+#ono{font-size:68px;animation:bnc 1.2s ease-in-out infinite}
+@keyframes bnc{50%{transform:translateY(-14px) scale(1.06)}}
+#ttl{color:#fff;font-weight:900;font-size:clamp(28px,9vw,52px);letter-spacing:.05em;text-shadow:0 3px 0 #d96b3f,0 10px 26px rgba(120,40,0,.45)}
+#howto{background:rgba(255,255,255,.9);border-radius:18px;padding:12px 20px;font-weight:700;font-size:14px;line-height:1.9;box-shadow:0 6px 20px rgba(120,40,0,.25)}
+#tbest{color:#fff;font-weight:800;text-shadow:0 2px 6px rgba(120,40,0,.5)}
+#go{color:#fff;font-weight:900;font-size:22px;text-shadow:0 2px 8px rgba(120,40,0,.55);animation:pul 1s ease-in-out infinite}
+@keyframes pul{50%{transform:scale(1.12)}}
+#result{background:rgba(40,16,8,.55);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);padding:24px}
+#result[hidden]{display:none}
+.panel{background:#fff8ee;border-radius:26px;padding:24px 34px;color:#5a3d1e;box-shadow:0 18px 50px rgba(60,20,0,.45);min-width:min(84vw,340px)}
+#rank{font-size:68px;font-weight:900;line-height:1}
+#rfc{min-height:22px;font-weight:900;color:#ff9f1c}
+#rscore{font-size:40px;font-weight:900}
+#rbest{font-weight:800;color:#a06a2c;font-size:15px}
+#rcounts{font-size:14px;font-weight:700;margin-top:10px;color:#7a5a3a;line-height:1.8}
+#retry{margin-top:16px;border:0;cursor:pointer;border-radius:999px;background:linear-gradient(180deg,#ffb64d,#ff8b2e);color:#fff;font-weight:900;font-size:20px;padding:13px 42px;box-shadow:0 6px 0 #d96b1f}
+#retry:active{transform:translateY(4px);box-shadow:0 2px 0 #d96b1f}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="start" type="button" class="ov">
+<span id="ono">🧅</span>
+<span id="ttl" data-gcn-title>たまねぎのヒゲぬき</span>
+<span id="howto">おんがくに あわせて タップで ヒゲを ぬこう！<br>白く ヒカった ときが ぬきどき♪<br>なが〜いヒゲは おさえっぱなしで ひっぱって！</span>
+<span id="tbest"></span>
+<span id="go">タップでスタート</span>
+</button>
+<div id="result" class="ov" hidden>
+<div class="panel">
+<div id="rank">S</div>
+<div id="rfc"></div>
+<div id="rscore">0</div>
+<div id="rbest"></div>
+<div id="rcounts"></div>
+<button id="retry" type="button">もういちど ▶</button>
+</div>
+</div>
+<script>
+(function(){
+"use strict";
+var cv=document.getElementById("c"),ctx=cv.getContext("2d");
+var startEl=document.getElementById("start"),resEl=document.getElementById("result");
+var W=0,H=0,D=1,cx=0,cy=0,R=100,safeTop=0;
+function resize(){D=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*D|0;cv.height=H*D|0;cv.style.width=W+"px";cv.style.height=H+"px";cx=W/2;cy=H*0.56;R=Math.min(W*0.42,H*0.3);}
+addEventListener("resize",resize);resize();
+try{var pb=document.createElement("div");pb.style.cssText="position:fixed;top:0;left:0;visibility:hidden;padding-top:env(safe-area-inset-top)";document.body.appendChild(pb);safeTop=pb.getBoundingClientRect().height;pb.parentNode.removeChild(pb);}catch(e0){}
+/* ---------- audio ---------- */
+var AC=window.AudioContext||window.webkitAudioContext,ac=null,master=null,nzBuf=null;
+function initAudio(){try{if(!ac&&AC){ac=new AC();master=ac.createGain();master.gain.value=0.9;master.connect(ac.destination);}if(ac&&ac.state==="suspended"){var p=ac.resume();if(p&&p.catch)p.catch(function(){});}}catch(e){}}
+function mtof(m){return 440*Math.pow(2,(m-69)/12);}
+function getNz(){if(nzBuf)return nzBuf;var n=ac.sampleRate|0,b=ac.createBuffer(1,n,ac.sampleRate),c=b.getChannelData(0);for(var i=0;i<n;i++)c[i]=Math.random()*2-1;nzBuf=b;return b;}
+function tone(f,d,ty,v,w,f2){if(!ac)return;try{var o=ac.createOscillator(),g=ac.createGain();o.type=ty;o.frequency.setValueAtTime(f,w);if(f2)o.frequency.exponentialRampToValueAtTime(f2,w+d);g.gain.setValueAtTime(v,w);g.gain.exponentialRampToValueAtTime(0.001,w+d);o.connect(g);g.connect(master);o.start(w);o.stop(w+d+0.05);}catch(e){}}
+function lead(f,d,v,w){if(!ac)return;try{var g=ac.createGain();g.gain.setValueAtTime(v,w);g.gain.exponentialRampToValueAtTime(0.001,w+d);g.connect(master);var i,o;for(i=0;i<2;i++){o=ac.createOscillator();o.type="square";o.frequency.value=f;o.detune.value=i?9:0;o.connect(g);o.start(w);o.stop(w+d+0.03);}}catch(e){}}
+function nz(d,v,w,fc,ty){if(!ac)return;try{var s=ac.createBufferSource();s.buffer=getNz();s.loop=true;var f=ac.createBiquadFilter();f.type=ty;f.frequency.value=fc;var g=ac.createGain();g.gain.setValueAtTime(v,w);g.gain.exponentialRampToValueAtTime(0.001,w+d);s.connect(f);f.connect(g);g.connect(master);s.start(w);s.stop(w+d+0.03);}catch(e){}}
+var stOsc=null,stGain=null;
+function strStart(){if(!ac)return;try{stOsc=ac.createOscillator();stGain=ac.createGain();stOsc.type="sawtooth";stOsc.frequency.value=170;stGain.gain.value=0;stGain.gain.setTargetAtTime(0.05,ac.currentTime,0.05);stOsc.connect(stGain);stGain.connect(master);stOsc.start();}catch(e){stOsc=null;}}
+function strSet(k){if(stOsc&&ac)try{stOsc.frequency.setTargetAtTime(170+320*k,ac.currentTime,0.03);}catch(e){}}
+function strStop(){if(stOsc){try{stGain.gain.setTargetAtTime(0,ac.currentTime,0.03);stOsc.stop(ac.currentTime+0.15);}catch(e){}stOsc=null;}}
+function pluckSnd(pf){if(!ac)return;var t=ac.currentTime;if(pf){tone(680,0.1,"square",0.2,t,1350);nz(0.05,0.1,t,4200,"highpass");}else tone(500,0.09,"square",0.15,t,760);}
+function missSnd(){if(ac)tone(170,0.2,"sawtooth",0.16,ac.currentTime,75);}
+function swishSnd(){if(ac)nz(0.07,0.07,ac.currentTime,800,"bandpass");}
+/* ---------- music (BPM120, 48 beats) ---------- */
+var BEAT=0.5,STEP=0.25,LEAD_T=1.0;
+var MEL=[72,0,76,0,79,0,76,0,81,0,79,81,84,0,79,0,76,0,79,0,81,0,84,0,81,0,84,81,77,0,81,0,
+72,0,76,0,79,0,84,0,83,0,79,0,74,0,79,0,77,0,81,0,84,0,81,84,79,0,83,0,86,0,84,83,
+84,0,79,0,76,0,72,0,74,0,79,0,83,0,79,74,76,0,81,0,84,0,81,76,74,0,77,0,79,0,0,0];
+var BASS=[36,43,45,41,36,43,41,43,36,43,41,43],BASSP=[0,-1,12,-1,0,-1,12,-1];
+var stepIdx=-4,stepTime=0,songStart=0,perfStart=0;
+function scheduleStep(i,w){
+var beat=i/2;
+if(beat<0){if(i%2===0)tone(1150,0.035,"square",0.1,w);return;}
+if(beat>49)return;
+var bar=Math.floor(beat/4),st=i%8;
+if(st===0||st===4)tone(150,0.13,"sine",0.5,w,46);
+if(st===2||st===6){nz(0.09,0.13,w,1800,"bandpass");tone(185,0.05,"triangle",0.08,w);}
+nz(0.03,st%2?0.032:0.05,w,7800,"highpass");
+var bp=BASSP[st];if(bp>=0)tone(mtof(BASS[bar]+bp),0.24,"triangle",0.16,w);
+var m=MEL[bar*8+st];if(m>0)lead(mtof(m),0.19,0.075,w);
+}
+setInterval(function(){
+if(state!=="playing"||!ac)return;
+var ahead=ac.currentTime+0.2;
+while(stepTime<ahead){scheduleStep(stepIdx,stepTime);
+for(var i=0;i<hairs.length;i++){var s=songStart+hairs[i].due-LEAD_T;if(s>=stepTime&&s<stepTime+STEP)tone(1900,0.03,"sine",0.045,stepTime+(s-stepTime));}
+stepIdx++;stepTime+=STEP;}
+},40);
+/* ---------- state ---------- */
+var state="title",started=false;
+var lat=0,IL=0.045,PW=0.08,GW=0.15;
+var score=0,combo=0,maxCombo=0,best=0,resolvedN=0,totalN=0;
+var counts={p:0,g:0,m:0};
+var hairs=[],ps=[],popups=[],shocks=[],motes=[];
+var holding=null,trauma=0,flashT=0,comboT=0,chartI=0,endT=25.3;
+var face={e:"idle",until:0},blinkT=0,nextBlink=2,perfNow=0,lastP=0;
+for(var i=0;i<20;i++)motes.push({x:Math.random(),y:Math.random(),s:0.5+Math.random(),p:Math.random()*6.28});
+var POOL=[[-0.45,-0.18],[-0.15,-0.3],[0.15,-0.3],[0.45,-0.18],[-0.58,0.05],[-0.25,0],[0.25,0],[0.58,0.05],[-0.42,0.28],[-0.13,0.22],[0.13,0.22],[0.42,0.28],[0,0.44],[-0.28,0.47],[0.28,0.47]];
+var CHART=[[0],[2],[4],[6],[8],[9],[10],[11],[12,1],[14],[15],[16],[17],[18],[19],[20],[21],[22],[23],[24.5],[25.5],[26.5],[27.5],[28,1],[30],[31],[32],[33],[34],[35],[36],[37],[38],[39],[40],[40.75],[41.5],[42],[43],[44,1],[46],[47]];
+function clamp(v,a,b){return v<a?a:v>b?b:v;}
+function ec(k){return 1-Math.pow(1-k,3);}
+function judgeNow(){if(ac)return ac.currentTime-lat-songStart;return performance.now()/1000-perfStart;}
+function faceSet(e,d){face.e=e;face.until=perfNow+(d||0.5);}
+function addPopup(x,y,txt,col,big){popups.push({x:x,y:Math.max(y,safeTop+70),txt:txt,col:col,t:0,big:!!big});}
+function burst(x,y,gold,n){var cols=gold?["#ffd34d","#fff3b0","#ffb43a"]:["#9fd8ff","#ffffff","#7ec8ff"];
+for(var i=0;i<n;i++){var a=Math.random()*6.283,v=1.5+Math.random()*4.5;ps.push({x:x,y:y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-1,l:1,c:cols[i%3],r:2+Math.random()*3});}}
+function ring(x,y,col){shocks.push({x:x,y:y,t:0,col:col});}
+/* ---------- chart / spawn ---------- */
+function spawnAt(c){var p=POOL[(Math.random()*POOL.length)|0];
+var h={due:c[0]*BEAT,type:c[1]?"long":"tap",len:2*BEAT,state:"grow",animT:0,phase:Math.random()*6.283,grabDt:0,stretch:0,fx:0,fy:0,bx:0,by:0,dx:0,dy:-1,perfect:false};
+h.bx=cx+p[0]*R;h.by=cy+R*0.06+p[1]*R;
+var vx=h.bx-cx,vy=h.by-cy-R*0.15,vl=Math.sqrt(vx*vx+vy*vy)||1;h.dx=vx/vl;h.dy=vy/vl;
+hairs.push(h);}
+/* ---------- scoring ---------- */
+function resolve(h,perfect,fromLong){
+if(h.state==="hit"||h.state==="done")return;
+h.state="hit";h.animT=0;h.perfect=perfect;resolvedN++;
+var tipx=h.bx+h.dx*R*0.4,tipy=h.by+h.dy*R*0.4;
+if(perfect){counts.p++;combo++;score+=100+Math.min(combo,50);faceSet("smile",0.5);burst(tipx,tipy,true,16);ring(h.bx,h.by,"#ffd34d");flashT=0.14;trauma=Math.min(trauma+0.22,1);addPopup(h.bx,h.by-R*0.5,"パーフェクト!","#ffb43a",true);}
+else{counts.g++;combo++;score+=60;faceSet("smile",0.4);burst(tipx,tipy,false,9);addPopup(h.bx,h.by-R*0.5,"いいね!","#7ec8ff",false);}
+if(fromLong){counts.p+=0;addPopup(h.bx,h.by-R*0.72,"なが〜い！","#ff9f1c",false);if(ac){var t=ac.currentTime,ns=[523,659,784,1047];for(var i=0;i<4;i++)tone(ns[i],0.09,"square",0.12,t+i*0.05);}}
+maxCombo=Math.max(maxCombo,combo);comboT=1;
+pluckSnd(perfect);GCN.score(score);}
+function missNote(h){
+if(h.state!=="grow"&&h.state!=="held")return;
+h.state="missed";h.animT=0;resolvedN++;counts.m++;combo=0;
+faceSet("hurt",0.7);missSnd();trauma=Math.min(trauma+0.35,1);
+addPopup(h.bx,h.by-R*0.5,"ミス…","#9aa0a8",false);}
+/* ---------- input ---------- */
+var active=false,pointerId=null,touchId=null,fx=0,fy=0;
+function down(x,y){
+if(state!=="playing")return;
+fx=x;fy=y;var t=judgeNow(),bestH=null,bestD=1e9;
+for(var i=0;i<hairs.length;i++){var h=hairs[i];if(h.state!=="grow")continue;var d=Math.abs(t-h.due);if(d<=GW&&d<bestD){bestD=d;bestH=h;}}
+if(bestH){
+if(bestH.type==="tap")resolve(bestH,bestD<=PW,false);
+else{holding=bestH;bestH.state="held";bestH.grabDt=t-bestH.due;bestH.stretch=0;strStart();}
+}else{swishSnd();addPopup(x,y-24,"ぷすっ…","#b09a80",false);}}
+function up(){
+if(holding){var h=holding;holding=null;strStop();
+if(h.stretch<1)missNote(h);}}
+function begin(kind,id,x,y){if(active){if(kind==="pointer"&&pointerId===null)pointerId=id;else if(kind==="touch"&&touchId===null)touchId=id;return;}
+if(kind==="pointer")pointerId=id;else touchId=id;active=true;down(x,y);}
+function hasT(l,id){for(var i=0;i<l.length;i++)if(l[i].identifier===id)return true;return false;}
+cv.addEventListener("pointerdown",function(e){e.preventDefault();if(e.isPrimary===false)return;
+if(active&&touchId===null&&pointerId!==null&&pointerId!==e.pointerId){active=false;up();}
+try{cv.setPointerCapture(e.pointerId);}catch(err){}begin("pointer",e.pointerId,e.clientX,e.clientY);},{passive:false});
+cv.addEventListener("pointermove",function(e){if(active&&pointerId===e.pointerId){fx=e.clientX;fy=e.clientY;}},{passive:false});
+cv.addEventListener("pointerup",function(e){if(pointerId===e.pointerId){active=false;pointerId=null;up();}});
+cv.addEventListener("pointercancel",function(e){if(pointerId===e.pointerId){pointerId=null;if(touchId===null){active=false;up();}}});
+cv.addEventListener("touchstart",function(e){e.preventDefault();
+if(touchId!==null&&!hasT(e.touches,touchId)){active=false;up();}
+var q=e.changedTouches[0];if(q)begin("touch",q.identifier,q.clientX,q.clientY);},{passive:false});
+cv.addEventListener("touchmove",function(e){e.preventDefault();for(var i=0;i<e.touches.length;i++){var q=e.touches[i];if(q.identifier===touchId){fx=q.clientX;fy=q.clientY;break;}}},{passive:false});
+cv.addEventListener("touchend",function(e){e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)if(e.changedTouches[i].identifier===touchId){touchId=null;active=false;up();break;}},{passive:false});
+cv.addEventListener("touchcancel",function(e){for(var i=0;i<e.changedTouches.length;i++)if(e.changedTouches[i].identifier===touchId){touchId=null;if(pointerId===null){active=false;up();}}},{passive:false});
+/* ---------- start / retry ---------- */
+function startGame(){
+if(started)return;started=true;startEl.hidden=true;
+score=0;combo=0;maxCombo=0;resolvedN=0;counts={p:0,g:0,m:0};
+hairs.length=0;ps.length=0;popups.length=0;shocks.length=0;holding=null;chartI=0;totalN=CHART.length;
+try{initAudio();}catch(e){}
+try{lat=(ac&&(ac.outputLatency||ac.baseLatency))||0;}catch(e){lat=0;}
+if(ac){songStart=ac.currentTime+2.0;stepIdx=-4;stepTime=ac.currentTime+0.25;}
+else perfStart=performance.now()/1000+2.0;
+state="playing";}
+startEl.addEventListener("click",startGame);
+startEl.addEventListener("pointerdown",function(e){e.preventDefault();startGame();});
+startEl.addEventListener("touchstart",function(e){e.preventDefault();startGame();},{passive:false});
+document.getElementById("retry").addEventListener("click",function(){
+if(state!=="results")return;
+resEl.hidden=true;started=true;
+score=0;combo=0;maxCombo=0;resolvedN=0;counts={p:0,g:0,m:0};
+hairs.length=0;ps.length=0;popups.length=0;shocks.length=0;holding=null;chartI=0;
+try{initAudio();}catch(e){}
+if(ac){songStart=ac.currentTime+2.0;stepIdx=-4;stepTime=ac.currentTime+0.25;}
+else perfStart=performance.now()/1000+2.0;
+state="playing";});
+function showResults(){
+state="results";
+var acc=(counts.p+counts.g*0.6)/totalN;
+var rk=acc>=0.93?"S":acc>=0.8?"A":acc>=0.65?"B":"C";
+document.getElementById("rank").textContent=rk;
+document.getElementById("rank").style.color=rk==="S"?"#ffb400":rk==="A"?"#ff7a59":rk==="B"?"#4a90d9":"#8a939b";
+document.getElementById("rscore").textContent=score;
+document.getElementById("rfc").textContent=maxCombo>=totalN?"✨ フルコンボ！ ✨":"";
+document.getElementById("rcounts").innerHTML="パーフェクト "+counts.p+"　いいね "+counts.g+"　ミス "+counts.m+"<br>最大コンボ "+maxCombo;
+var nb=score>best;if(nb)best=score;
+document.getElementById("rbest").textContent=(nb?"🎉 新記録！ ":"")+"ベスト "+best;
+resEl.hidden=false;
+if(nb)GCN.save(JSON.stringify({best:best}));
+GCN.score(score);}
+/* ---------- drawing ---------- */
+function drawBG(now){
+var g=ctx.createLinearGradient(0,0,0,H);
+g.addColorStop(0,"#ffd34d");g.addColorStop(0.45,"#ff9d5c");g.addColorStop(1,"#ff7e6b");
+ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ctx.fillStyle="#ffdf6b";ctx.beginPath();ctx.arc(W*0.82,H*0.14,R*0.42,0,6.283);ctx.fill();
+ctx.fillStyle="rgba(255,240,170,0.5)";ctx.beginPath();ctx.arc(W*0.82,H*0.14,R*0.6,0,6.283);ctx.fill();
+var i,m;
+ctx.fillStyle="rgba(255,255,255,0.85)";
+for(i=0;i<3;i++){var cxx=(W*(0.2+i*0.3)+Math.sin(perfNow*0.05+i)*W*0.05),cy2=H*(0.1+i*0.06);
+ctx.beginPath();ctx.ellipse(cxx,cy2,R*0.5,R*0.16,0,0,6.283);ctx.ellipse(cxx-R*0.3,cy2+R*0.05,R*0.28,R*0.12,0,0,6.283);ctx.ellipse(cxx+R*0.32,cy2+R*0.05,R*0.3,R*0.12,0,0,6.283);ctx.fill();}
+var gg=ctx.createLinearGradient(0,H*0.78,0,H);gg.addColorStop(0,"#8fce6e");gg.addColorStop(1,"#57a34b");
+ctx.fillStyle=gg;ctx.beginPath();ctx.moveTo(0,H*0.82);ctx.quadraticCurveTo(W*0.5,H*0.76,W,H*0.83);ctx.lineTo(W,H);ctx.lineTo(0,H);ctx.fill();
+ctx.globalCompositeOperation="lighter";
+for(i=0;i<motes.length;i++){m=motes[i];var mx=(m.x*W+Math.sin(perfNow*0.3+m.p)*20),my=(m.y*H+perfNow*10*m.s)%H;
+ctx.globalAlpha=0.12+0.1*Math.sin(perfNow+m.p);ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(mx,my,2.5*m.s,0,6.283);ctx.fill();}
+ctx.globalAlpha=1;ctx.globalCompositeOperation="source-over";}
+function drawOnion(now){
+var sq=1+0.015*Math.sin(perfNow*1.8);
+if(state==="playing"&&now>-0.5){var ph=((now/BEAT)%1+1)%1;sq*=1+0.045*Math.exp(-ph*7);}
+var rw=R*sq,rh=R*(2-sq)*0.98;
+ctx.save();ctx.translate(cx,cy);
+ctx.fillStyle="rgba(70,30,10,0.25)";ctx.beginPath();ctx.ellipse(0,rh*0.92,rw*0.8,rh*0.18,0,0,6.283);ctx.fill();
+var g=ctx.createRadialGradient(-rw*0.25,-rh*0.3,rw*0.2,0,0,rw*1.15);
+g.addColorStop(0,"#ffffff");g.addColorStop(0.55,"#f6ecd9");g.addColorStop(1,"#e2cba4");
+ctx.fillStyle=g;ctx.beginPath();ctx.ellipse(0,0,rw,rh,0,0,6.283);ctx.fill();
+ctx.strokeStyle="rgba(190,160,120,0.25)";ctx.lineWidth=rw*0.02;
+var k;for(k=-2;k<=2;k++){ctx.beginPath();ctx.moveTo(k*rw*0.18,-rh*0.95);ctx.quadraticCurveTo(k*rw*0.34,0,k*rw*0.1,rh*0.95);ctx.stroke();}
+ctx.fillStyle="rgba(255,255,255,0.5)";ctx.beginPath();ctx.ellipse(-rw*0.34,-rh*0.36,rw*0.16,rh*0.26,-0.5,0,6.283);ctx.fill();
+ctx.strokeStyle="#5da23f";ctx.lineWidth=rw*0.05;ctx.lineCap="round";
+for(k=-1;k<=1;k++){ctx.beginPath();ctx.moveTo(k*rw*0.1,-rh*0.92);ctx.quadraticCurveTo(k*rw*0.28,-rh*1.18,k*rw*0.42,-rh*1.3);ctx.stroke();}
+ctx.fillStyle="#b88a5a";ctx.beginPath();ctx.ellipse(0,rh*0.96,rw*0.1,rh*0.05,0,0,6.283);ctx.fill();
+var e=face.e;if(perfNow>face.until&&e!=="idle"){face.e="idle";e="idle";}
+if(e==="idle"){if(perfNow>nextBlink){blinkT=0.13;nextBlink=perfNow+2+Math.random()*3;}if(blinkT>0)e="blink";}
+var ey=-rh*0.12,ex=rw*0.3,er=rw*0.09;
+ctx.fillStyle="#3a2a1a";
+if(e==="blink"){ctx.strokeStyle="#3a2a1a";ctx.lineWidth=rw*0.035;ctx.beginPath();ctx.moveTo(-ex-er,ey);ctx.lineTo(-ex+er,ey);ctx.moveTo(ex-er,ey);ctx.lineTo(ex+er,ey);ctx.stroke();}
+else if(e==="hurt"){ctx.strokeStyle="#3a2a1a";ctx.lineWidth=rw*0.035;for(k=-1;k<=1;k+=2){ctx.beginPath();ctx.moveTo(k*ex-er,ey-er);ctx.lineTo(k*ex+er,ey+er);ctx.moveTo(k*ex+er,ey-er);ctx.lineTo(k*ex-er,ey+er);ctx.stroke();}}
+else{var sc=e==="wow"?1.35:1;ctx.beginPath();ctx.arc(-ex,ey,er*sc,0,6.283);ctx.arc(ex,ey,er*sc,0,6.283);ctx.fill();
+ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(-ex-er*0.3,ey-er*0.3,er*0.32,0,6.283);ctx.arc(ex-er*0.3,ey-er*0.3,er*0.32,0,6.283);ctx.fill();}
+ctx.strokeStyle="#3a2a1a";ctx.lineWidth=rw*0.035;ctx.lineCap="round";
+if(e==="smile"){ctx.beginPath();ctx.arc(0,rh*0.08,rw*0.14,0.15*Math.PI,0.85*Math.PI);ctx.stroke();}
+else if(e==="hurt"){ctx.beginPath();ctx.arc(0,rh*0.2,rw*0.1,1.15*Math.PI,1.85*Math.PI);ctx.stroke();}
+else if(e==="wow"){ctx.beginPath();ctx.arc(0,rh*0.12,rw*0.09,0,6.283);ctx.stroke();}
+else{ctx.beginPath();ctx.arc(0,rh*0.06,rw*0.1,0.2*Math.PI,0.8*Math.PI);ctx.stroke();}
+ctx.fillStyle="rgba(255,140,140,0.3)";ctx.beginPath();ctx.ellipse(-rw*0.5,rh*0.08,rw*0.1,rh*0.06,0,0,6.283);ctx.ellipse(rw*0.5,rh*0.08,rw*0.1,rh*0.06,0,0,6.283);ctx.fill();
+ctx.restore();}
+function drawHair(h,now){
+var g=h.state==="grow"||h.state==="held"?ec(clamp((now-(h.due-LEAD_T))/LEAD_T,0,1)):1;
+if(g<=0.02)return;
+var maxL=R*0.34*(h.type==="long"?1.55:1),L=maxL*g;
+var bx=h.bx,by=h.by,ang=Math.atan2(h.dy,h.dx),alpha=1,col="#4a3320",lw=R*0.03;
+if(h.type==="long")lw=R*0.042;
+if(h.state==="missed"){var k=clamp(h.animT/0.5,0,1);ang+=(Math.PI/2-ang)*k*0.75;col="#9a917f";alpha=1-clamp((h.animT-0.7)/0.6,0,1);L=maxL*(1-k*0.15);}
+if(h.state==="hit"){var k2=clamp(h.animT/0.32,0,1);var off=ec(k2)*R*0.85;var a0=Math.atan2(h.dy,h.dx);bx+=Math.cos(a0)*off;by+=Math.sin(a0)*off;alpha=1-k2;}
+if(alpha<=0)return;
+var dx=Math.cos(ang),dy=Math.sin(ang),px=-dy,py=dx;
+var wig=Math.sin(perfNow*7+h.phase)*L*0.18*(h.type==="long"?1.6:1);
+var tipx=bx+dx*L+px*wig,tipy=by+dy*L+py*wig;
+if(h.state==="held"){
+var des=maxL*g*(1.05+0.75*Math.min(h.stretch,1.1));
+var sx=bx+dx*des,sy=by+dy*des;
+var vx=h.fx-bx,vy=h.fy-by,vl=Math.sqrt(vx*vx+vy*vy)||1,cl=Math.min(vl,maxL*1.9);
+tipx=sx*0.45+(bx+vx/vl*cl)*0.55;tipy=sy*0.45+(by+vy/vl*cl)*0.55;}
+var midx=(bx+tipx)/2+px*wig*1.4,midy=(by+tipy)/2+py*wig*1.4;
+var glow=h.state==="grow"&&now>h.due-0.12;
+ctx.save();ctx.globalAlpha=alpha;
+if(glow){ctx.shadowColor="#ffd34d";ctx.shadowBlur=16;}
+ctx.strokeStyle=glow?"#6b4a1e":col;ctx.lineWidth=lw;ctx.lineCap="round";
+ctx.beginPath();ctx.moveTo(bx,by);ctx.quadraticCurveTo(midx,midy,tipx,tipy);ctx.stroke();
+ctx.restore();
+if(h.state==="held"){ctx.strokeStyle="rgba(255,211,77,0.9)";ctx.lineWidth=3;
+ctx.beginPath();ctx.arc(bx,by,R*0.1,-Math.PI/2,-Math.PI/2+clamp(h.stretch,0,1)*6.283);ctx.stroke();
+if(Math.random()<0.3)ps.push({x:tipx,y:tipy,vx:(Math.random()-0.5)*2,vy:(Math.random()-0.5)*2,l:0.6,c:"#fff",r:2});}}
+function sparkle(x,y,r,a){ctx.save();ctx.globalAlpha=a;ctx.fillStyle="#fff";
+ctx.beginPath();ctx.moveTo(x,y-r);ctx.quadraticCurveTo(x,y,x+r,y);ctx.quadraticCurveTo(x,y,x,y+r);ctx.quadraticCurveTo(x,y,x-r,y);ctx.quadraticCurveTo(x,y,x,y-r);ctx.fill();ctx.restore();}
+function drawHUD(now){
+if(state!=="playing")return;
+ctx.fillStyle="rgba(0,0,0,0.25)";ctx.fillRect(0,0,W,4);
+ctx.fillStyle="#ffd34d";ctx.fillRect(0,0,W*clamp(resolvedN/totalN,0,1),4);
+ctx.textAlign="left";ctx.textBaseline="top";
+ctx.font="800 20px system-ui,sans-serif";
+ctx.lineWidth=4;ctx.strokeStyle="rgba(60,20,0,0.6)";
+var st="SCORE "+score;ctx.strokeText(st,14,safeTop+12);ctx.fillStyle="#fff";ctx.fillText(st,14,safeTop+12);
+ctx.font="800 15px system-ui,sans-serif";
+var nb=Math.ceil(now/BEAT),bar=Math.floor(nb/4)+1;
+if(nb>=-2&&nb<=48){var bt=nb<0?"じゅんび…":(nb%4===0?"●":"○")+"  "+bar+" 小節";
+ctx.strokeText(bt,14,safeTop+38);ctx.fillStyle="#ffe9a8";ctx.fillText(bt,14,safeTop+38);}
+if(combo>=2&&comboT>0){var s2=1+0.25*comboT;
+ctx.save();ctx.translate(cx,safeTop+46);ctx.scale(s2,s2);ctx.textAlign="center";
+ctx.font="900 30px system-ui,sans-serif";ctx.lineWidth=5;ctx.strokeStyle="rgba(60,20,0,0.65)";
+ctx.strokeText(combo+" コンボ!",0,0);ctx.fillStyle="#ffd34d";ctx.fillText(combo+" コンボ!",0,0);ctx.restore();}}
+/* ---------- frame ---------- */
+function frame(){
+requestAnimationFrame(frame);
+perfNow=performance.now()/1000;
+var dt=Math.min(perfNow-lastP||0.016,0.05);lastP=perfNow;
+var now=judgeNow();
+if(blinkT>0)blinkT-=dt;
+if(comboT>0)comboT-=dt*2.5;
+ctx.setTransform(D,0,0,D,0,0);
+if(state==="playing"){
+while(chartI<CHART.length&&CHART[chartI][0]*BEAT<=now+LEAD_T){spawnAt(CHART[chartI]);chartI++;}
+var i,h;
+for(i=0;i<hairs.length;i++){h=hairs[i];
+if(h.state==="grow"&&now>h.due+GW+0.03)missNote(h);
+if(h.state==="hit"||h.state==="missed"){h.animT+=dt;
+if(h.state==="hit"&&h.animT>0.34)h.state="done";
+if(h.state==="missed"&&h.animT>1.3)h.state="done";}}
+if(holding){holding.fx=fx;holding.fy=fy;
+holding.stretch=clamp((now-holding.due)/holding.len,0,1);
+strSet(holding.stretch);
+if(holding.stretch>=1){var hh=holding;holding=null;strStop();
+resolve(hh,Math.abs(hh.grabDt)<=PW,true);}}
+if(now>endT&&resolvedN>=totalN){showResults();}}
+drawBG(now);
+if(trauma>0){var s=trauma*trauma*16;trauma=Math.max(trauma-0.03,0);
+ctx.translate((Math.random()-0.5)*s,(Math.random()-0.5)*s);}
+for(var j=0;j<hairs.length;j++)drawHair(hairs[j],now);
+drawOnion(now);
+for(j=ps.length-1;j>=0;j--){var p=ps[j];p.x+=p.vx;p.y+=p.vy;p.vy+=0.13;p.l-=0.022;
+if(p.l<=0){ps.splice(j,1);continue;}
+ctx.globalAlpha=p.l;ctx.fillStyle=p.c;ctx.fillRect(p.x-p.r/2,p.y-p.r/2,p.r,p.r);}
+ctx.globalAlpha=1;
+for(j=shocks.length-1;j>=0;j--){var sk=shocks[j];sk.t+=dt*2.6;
+if(sk.t>=1){shocks.splice(j,1);continue;}
+ctx.globalAlpha=(1-sk.t)*0.8;ctx.strokeStyle=sk.col;ctx.lineWidth=4*(1-sk.t)+1;
+ctx.beginPath();ctx.arc(sk.x,sk.y,sk.t*R*0.55,0,6.283);ctx.stroke();}
+ctx.globalAlpha=1;
+for(j=popups.length-1;j>=0;j--){var pp=popups[j];pp.t+=dt;
+if(pp.t>0.8){popups.splice(j,1);continue;}
+var ky=pp.y-40*ec(clamp(pp.t/0.8,0,1)),al=pp.t>0.55?(0.8-pp.t)/0.25:1;
+ctx.save();ctx.globalAlpha=al;ctx.textAlign="center";ctx.textBaseline="middle";
+ctx.font=(pp.big?"900 27px":"800 20px")+" system-ui,sans-serif";
+ctx.lineWidth=5;ctx.strokeStyle="rgba(255,255,255,0.9)";ctx.strokeText(pp.txt,pp.x,ky);
+ctx.fillStyle=pp.col;ctx.fillText(pp.txt,pp.x,ky);ctx.restore();}
+drawHUD(now);
+if(flashT>0){flashT-=dt;ctx.fillStyle="rgba(255,240,180,"+clamp(flashT*2.5,0,0.3)+")";ctx.fillRect(0,0,W,H);}}
+/* ---------- save ---------- */
+GCN.onInit=function(s){try{if(s&&typeof s.best==="number")best=s.best;
+document.getElementById("tbest").textContent=best>0?"ベストスコア "+best:"";}catch(e){}};
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
