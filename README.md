@@ -1,4 +1,4 @@
-# 無題のゲーム
+# タマネギひげぬき
 
 ▶ 遊ぶ: https://gcn-play.com/play/lfzesuvg0ypt
 （このゲームが公開されていない間、上の URL は開けません）

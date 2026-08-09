@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "gameId": "lfzesuvg0ypt",
-  "title": "無題のゲーム",
+  "title": "タマネギひげぬき",
   "versionId": "f09e9af3-68fb-442d-9417-93758509330d",
-  "snapshotAt": "2026-08-08T18:24:57.612Z",
+  "snapshotAt": "2026-08-09T04:51:26.069Z",
   "playUrl": "https://gcn-play.com/play/lfzesuvg0ypt",
   "files": [
     {
       "path": "README.md",
       "mime": "text/markdown; charset=utf-8",
-      "bytes": 1868,
-      "sha256": "521203ec94cb66b73b7c93071e30cfaebd20515b2da32b8568ae86df286d23b5"
+      "bytes": 1874,
+      "sha256": "e45a153ee27a335af379bd0d1c1a9108907750615892b60c896d173856ffea7a"
     },
     {
       "path": "index.html",
