@@ -2,8 +2,8 @@
   "schema": 1,
   "gameId": "lfzesuvg0ypt",
   "title": "タマネギひげぬき",
-  "versionId": "5801d278-96ae-4006-97dc-e1248dc0d9a4",
-  "snapshotAt": "2026-08-09T09:12:45.470Z",
+  "versionId": "c347b423-97de-43ec-a29a-8bf1e04151b4",
+  "snapshotAt": "2026-08-09T12:53:38.037Z",
   "playUrl": "https://gcn-play.com/play/lfzesuvg0ypt",
   "files": [
     {
@@ -15,8 +15,8 @@
     {
       "path": "index.html",
       "mime": "text/html; charset=utf-8",
-      "bytes": 52787,
-      "sha256": "6c60f391098f72701fe3823d06e60c0c4263e20460293343424e30c09963808c"
+      "bytes": 52126,
+      "sha256": "c749937f33006abb955bd03c2209f1ae8c0010f429d04f30883db938443a50d5"
     }
   ],
   "skipped": []
